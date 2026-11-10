@@ -19,8 +19,20 @@ class ReviewerEngine {
     required Agent reviewer,
     required AgentReply targetReply,
     List<({String id, String text})> values = const [],
+    String? engineSummary,
   }) {
     final systemPrompt = reviewer.systemPrompt ?? '';
+    // What the engine already settled against the recorded facts: the
+    // reviewer is asked about what remains, not to re-check what is
+    // confirmed (platform spec 30 §5.1).
+    final engineBlock = engineSummary == null
+        ? ''
+        : '''
+
+# Recorded-fact check (already done by the engine)
+$engineSummary
+Claims marked supported are confirmed by recorded facts — do not doubt them. Judge the rest: what is unverified, unclear, or missing for the request.
+''';
     final valueBlock = values.isEmpty
         ? ''
         : '''
@@ -39,7 +51,7 @@ agent: ${targetReply.agentId}
 model: ${targetReply.model}
 content:
 ${targetReply.content}
-$valueBlock
+$engineBlock$valueBlock
 # Output Format (strict JSON)
 {"verdict": "pass" | "fail" | "revise", "severity": "low" | "medium" | "high" | null, "comments": "..."${values.isEmpty ? '' : ', "valuePriorityId": "<id from the list above or null>", "valueEffect": "violated" | "overapplied" | null'}}
 ''';

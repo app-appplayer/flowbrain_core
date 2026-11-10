@@ -22,7 +22,25 @@ class AgentConfig {
     this.enableManagerRouting = true,
     this.enableReviewer = true,
     this.recordLifecycleAsFacts = true,
+    this.answerRewriteRounds = 0,
+    this.answerRewriteBudget,
+    this.answerRewriteStatuses = const {'conflicting'},
   });
+
+  /// Which marked sentences a rewrite round gives back: the check's status
+  /// names. A contradicted sentence is always wrong; an unsupported one may
+  /// be new work (a scene, a plan) that no record holds, so it is given back
+  /// only when the host names it.
+  final Set<String> answerRewriteStatuses;
+
+  /// How many times an answer the check marked is given back to the agent to
+  /// rewrite the marked sentences on the facts named (platform spec 30 §5.1).
+  /// `0` (default) never rewrites.
+  final int answerRewriteRounds;
+
+  /// How long the rewrite rounds of one answer may take in all; null is no
+  /// limit beyond [answerRewriteRounds].
+  final Duration? answerRewriteBudget;
 
   /// Default model used when an Agent has no explicit `model` (rare — most
   /// callers supply a `ModelSpec` at `createAgent` time).
@@ -72,8 +90,15 @@ class AgentConfig {
     bool? enableManagerRouting,
     bool? enableReviewer,
     bool? recordLifecycleAsFacts,
+    int? answerRewriteRounds,
+    Duration? answerRewriteBudget,
+    Set<String>? answerRewriteStatuses,
   }) =>
       AgentConfig(
+        answerRewriteRounds: answerRewriteRounds ?? this.answerRewriteRounds,
+        answerRewriteBudget: answerRewriteBudget ?? this.answerRewriteBudget,
+        answerRewriteStatuses:
+            answerRewriteStatuses ?? this.answerRewriteStatuses,
         defaultModel: defaultModel ?? this.defaultModel,
         conversationTtl: conversationTtl ?? this.conversationTtl,
         maxConversationTurns: maxConversationTurns ?? this.maxConversationTurns,

@@ -1,3 +1,21 @@
+## 0.2.0 - 2026-11-10 - Answers checked against the knowledge, engine-first routing and review
+
+### Breaking (behaviour through the dependency)
+- `mcp_knowledge` `^0.2.7` → `^0.3.0` and `mcp_bundle` `^0.4.12` → `^0.4.14`. The re-exported knowledge types (`FactGraphRuntime`, `Profile`, `PhilosophyEngine`, …) now carry the behaviour of `mcp_knowledge` 0.3.0, `mcp_knowledge_ops` 0.4.0 and `mcp_fact_graph` 0.3.0 (see those CHANGELOGs; a fact graph built without explicit settings no longer gets the multilingual response policy, the starter minimum fields, the starter view computers or the English-singular query expansion).
+
+### Added
+- `AgentResponseGatePort` (`InfraPorts.agentResponseGate`): the host checks an agent's answer against what the knowledge holds before it is delivered. `AgentResponseCheck` delivers the answer as given or annotated, or refuses it (`AgentResponseBlockedException`); `AgentRewriteRequest` names a marked sentence and the recorded statements it should rest on. A check that cannot be made leaves the answer as it is. Without the port agents behave as before.
+- Rewrite rounds: `AgentConfig.answerRewriteRounds` (default `0`, never), `answerRewriteBudget` and `answerRewriteStatuses` (default `{'conflicting'}`). A marked answer is asked again with what not to say and what the record says, checked again each round, and the best version by the check is delivered.
+- `RoutingDecision.decidedBy` and `ReviewResult.decidedBy` (`engine` or `model`) and `ReviewResult.engineCheck`: how much of a judgement rested on the model.
+
+### Changed
+- Routing: with no candidate or exactly one the engine routes without asking the model, and a pick outside the candidates is refused.
+- Review: with a response gate, content that contradicts a recorded fact fails and content whose every claim is supported passes without asking the model; hedged sentences do not count against it.
+- An agent is registered once as an `agent` entity before the first lifecycle fact that names it, so the fact graph's integrity check accepts those facts.
+
+### Backward compatibility
+- The agent API is additive. The minor version moves because the re-exported knowledge packages changed behaviour.
+
 ## 0.1.10 - 2026-11-01 - Agent context and output ports, review score scale (additive)
 
 ### Added

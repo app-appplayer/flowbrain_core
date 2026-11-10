@@ -591,11 +591,17 @@ class RoutingDecision {
     required this.targetAgentId,
     required this.confidence,
     this.reason,
+    this.decidedBy = 'model',
   });
 
   final String targetAgentId;
   final double confidence; // 0.0 ~ 1.0
   final String? reason;
+
+  /// Who settled the routing: `engine` when the constraints left one or no
+  /// candidate, or refused a pick outside them; `model` when the manager
+  /// chose among several (platform spec 30 §5.1, 12 §4).
+  final String decidedBy;
 
   /// Parsing fallback when the manager LLM returns malformed output.
   static const RoutingDecision parseError = RoutingDecision(
@@ -630,11 +636,23 @@ class ReviewResult {
     this.comments,
     this.valuePriorityId,
     this.valueEffect,
+    this.decidedBy = 'model',
+    this.engineCheck,
   });
 
   final ReviewVerdict verdict;
   final ReviewSeverity? severity;
   final String? comments;
+
+  /// Who settled the verdict: `engine` when the content contradicted what
+  /// is recorded (the deterministic check decided, whatever the model
+  /// said), `model` otherwise. Read over time, this is how much of the
+  /// judgement still rests on the model (platform spec 30 §5.1, 12 §4).
+  final String decidedBy;
+
+  /// The deterministic check of the reviewed content against the recorded
+  /// facts, when a gate was there to make it.
+  final Map<String, dynamic>? engineCheck;
 
   /// The value priority the verdict turns on, when the reviewer named one.
   final String? valuePriorityId;

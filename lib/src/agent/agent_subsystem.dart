@@ -69,6 +69,7 @@ class AgentSubsystem {
       llmProviders: infraPorts.llmProviders,
       contextPort: infraPorts.agentContext,
       outputPort: infraPorts.agentOutputs,
+      responseGate: infraPorts.agentResponseGate,
     );
     return AgentSubsystem._(registry: registry, runtime: runtime);
   }

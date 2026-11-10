@@ -18,7 +18,9 @@ import 'package:mcp_knowledge/mcp_knowledge.dart' show KnowledgeEventBus;
 import 'agent_config.dart';
 import 'agent_event.dart';
 import 'agent_exception.dart';
+import 'agent_lifecycle_entity.dart';
 import 'agent_lifecycle_fact.dart';
+import '../system/knowledge_system.dart' show KnowledgeSystem;
 import 'agent_models.dart';
 
 /// Forward declaration to keep `agent_registry.dart` decoupled from the
@@ -220,6 +222,7 @@ class AgentRegistry {
           workspaceId: current.workspaceId,
           timestamp: deletedAt,
         );
+        await ensureAgentEntity(ks as KnowledgeSystem, fact);
         await ks.facts.writeFacts([fact]);
       } catch (e) {
         _eventBus.emit(AgentLifecycleFactFailedEvent(
@@ -426,6 +429,7 @@ class AgentRegistry {
           kind: kind,
           timestamp: now,
         );
+        await ensureAgentEntity(ks as KnowledgeSystem, fact);
         await ks.facts.writeFacts([fact]);
       } catch (e) {
         _eventBus.emit(AgentLifecycleFactFailedEvent(

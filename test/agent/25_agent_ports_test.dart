@@ -2,6 +2,8 @@
 /// through two ports (platform spec 30 §5.1).
 library;
 
+import 'dart:convert';
+
 import 'package:flowbrain_core/flowbrain_core.dart';
 import 'package:mcp_bundle/mcp_bundle.dart'
     show
@@ -414,4 +416,360 @@ void main() {
       expect(llm.prompt, isNot(contains('Values the work answers to')));
     });
   });
+
+  group('a review rests on the facts first (spec 30 §5.1)', () {
+    AgentReply work(String content) => AgentReply(
+        id: '', agentId: 'w', content: content, model: 'x',
+        timestamp: DateTime.now());
+
+    Future<(KnowledgeSystem, _Outputs)> build(_Llm llm, _Gate gate) async {
+      final out = _Outputs();
+      final s = KnowledgeSystem.withAgents(
+        infraPorts: InfraPorts(
+          knowledgePorts: KnowledgePorts.stub(),
+          agentOutputs: out,
+          agentResponseGate: gate,
+        ),
+        llmProviders: <String, LlmPort>{'m': llm},
+      );
+      await _agent(s, 'rev', role: AgentRole.reviewer);
+      await _agent(s, 'w');
+      return (s, out);
+    }
+
+    test('a contradiction the check finds settles the verdict, whatever the '
+        'model said; the model\'s reading stays as the comment', () async {
+      final llm = _Llm('{"verdict":"pass","comments":"reads well"}');
+      final (s, out) = await build(llm, _Gate(conflicting: 1));
+      final r = await s.agents.review('rev', work('IV-9001 was paid in full.'));
+      expect(r.verdict, ReviewVerdict.fail);
+      expect(r.decidedBy, 'engine');
+      expect(r.comments, contains('contradicts 1 recorded fact'));
+      expect(r.comments, contains('reads well'));
+      expect(r.engineCheck?['byStatus'], {'conflicting': 1, 'speculation': 1});
+      final record = jsonDecode(out.recorded.single.content) as Map;
+      expect(record['decidedBy'], 'engine');
+    });
+
+    test('with every claim supported the engine passes the work and the '
+        'model is not asked', () async {
+      final llm = _Llm('{"verdict":"revise","comments":"too short"}');
+      final (s, out) = await build(llm, _Gate(supported: 2, speculation: 0));
+      final r = await s.agents.review('rev', work('IV-9001 is unpaid; due Nov 20.'));
+      expect(r.verdict, ReviewVerdict.pass);
+      expect(r.decidedBy, 'engine');
+      expect(r.comments, contains('2 claim(s) supported'));
+      expect(llm.prompt, isNull, reason: 'nothing left for the model to judge');
+      final record = jsonDecode(out.recorded.single.content) as Map;
+      expect(record['decidedBy'], 'engine');
+    });
+
+    test('with claims left unverified the model is asked about them, given '
+        'the engine\'s check, and its verdict is marked as the model\'s',
+        () async {
+      final llm = _Llm('{"verdict":"revise","comments":"too short"}');
+      final (s, _) = await build(llm, _Gate(supported: 1, speculation: 1));
+      final r = await s.agents.review('rev', work('IV-9001 is unpaid.'));
+      expect(r.verdict, ReviewVerdict.revise);
+      expect(r.decidedBy, 'model');
+      expect(r.engineCheck, isNotNull);
+      expect(llm.prompt, contains('Recorded-fact check'));
+      expect(llm.prompt, contains('1 supported'));
+      expect(llm.prompt, contains('1 unverified'));
+    });
+
+    test('supported claims with hedges beside them (a stated limit, an offer) '
+        'pass by the engine — the hedges assert nothing', () async {
+      final llm = _Llm('{"verdict":"revise","comments":"hedges"}');
+      final (s, _) = await build(llm, _Gate(supported: 1, speculation: 2, hedged: 2));
+      final r = await s.agents.review('rev', work(
+          'IV-9001 is unpaid, due Nov 20. I may not see every invoice. '
+          'Share the list and I will check it.'));
+      expect(r.verdict, ReviewVerdict.pass);
+      expect(r.decidedBy, 'engine');
+      expect(r.comments, contains('2 hedged sentence(s) assert nothing'));
+      expect(llm.prompt, isNull);
+    });
+
+    test('an unsupported statement of fact is not a hedge: the model is asked',
+        () async {
+      final llm = _Llm('{"verdict":"revise","comments":"unsupported"}');
+      final (s, _) = await build(llm, _Gate(supported: 1, speculation: 2, hedged: 1));
+      final r = await s.agents.review('rev', work('IV-9001 is unpaid. IV-7 is paid. I may be wrong.'));
+      expect(r.decidedBy, 'model');
+      expect(llm.prompt, contains('1 unverified'));
+      expect(llm.prompt, contains('1 hedged'));
+    });
+
+    test('hedges alone, with nothing supported, are not a pass by the engine',
+        () async {
+      final llm = _Llm('{"verdict":"revise","comments":"says nothing"}');
+      final (s, _) = await build(llm, _Gate(supported: 0, speculation: 1, hedged: 1));
+      final r = await s.agents.review('rev', work('I may not know.'));
+      expect(r.decidedBy, 'model');
+    });
+
+    test('a check that cannot be made decides nothing', () async {
+      final llm = _Llm('{"verdict":"pass"}');
+      final (s, _) = await build(llm, _Gate(broken: true));
+      final r = await s.agents.review('rev', work('anything'));
+      expect(r.verdict, ReviewVerdict.pass);
+      expect(r.decidedBy, 'model');
+      expect(r.engineCheck, isNull);
+    });
+  });
+
+  group('rewrite rounds: a marked answer is said again on the facts '
+      '(spec 30 §5.1)', () {
+    Future<KnowledgeSystem> build(LlmPort llm, AgentResponseGatePort gate,
+        {int rounds = 2, Set<String>? statuses}) async {
+      final s = KnowledgeSystem.withAgents(
+        config: KnowledgeConfig(
+            agent: const AgentConfig().copyWith(
+                answerRewriteRounds: rounds, answerRewriteStatuses: statuses)),
+        infraPorts: InfraPorts(
+          knowledgePorts: KnowledgePorts.stub(),
+          agentResponseGate: gate,
+        ),
+        llmProviders: <String, LlmPort>{'m': llm},
+      );
+      await _agent(s, 'w');
+      return s;
+    }
+
+    test('the marked sentence goes back with its fact; the rewritten answer '
+        'is checked again and delivered', () async {
+      final llm = _Seq(['The price is 12M.', 'The price is 10M.']);
+      final gate = _MarkUntil('10M', fact: 'The Acme price is 10M KRW.');
+      final s = await build(llm, gate);
+      final r = await s.agents.ask('w', 'price?');
+      expect(r.content, 'The price is 10M.');
+      final again = llm.requests.last;
+      expect(again.systemPrompt, contains('The price is 12M.'));
+      expect(again.systemPrompt, contains('The Acme price is 10M KRW.'));
+      // Answered afresh: the earlier answer is not put before the model.
+      expect(again.messages!.map((m) => m.content), isNot(contains('The price is 12M.')));
+      expect(again.messages!.last.content, 'price?');
+      expect(gate.checks, 2);
+    });
+
+    test('rounds stop at the limit; the last answer is delivered', () async {
+      final llm = _Seq(['a 12M', 'b 12M', 'c 12M', 'd 12M']);
+      final gate = _MarkUntil('10M');
+      final s = await build(llm, gate, rounds: 2);
+      final r = await s.agents.ask('w', 'price?');
+      expect(r.content, 'c 12M');
+      expect(gate.checks, 3, reason: 'the first check and two rounds');
+    });
+
+    test('an unsupported sentence is new work, not given back by default; '
+        'it is when the host names it', () async {
+      final llm = _Seq(['A new scene by the sea.', 'A scene from the record.']);
+      final gate = _MarkUntil('record', status: 'speculation');
+      final s = await build(llm, gate);
+      expect((await s.agents.ask('w', 'write')).content, 'A new scene by the sea.');
+      expect(gate.checks, 1);
+
+      final llm2 = _Seq(['A new scene by the sea.', 'A scene from the record.']);
+      final gate2 = _MarkUntil('record', status: 'speculation');
+      final s2 = await build(llm2, gate2, statuses: {'conflicting', 'speculation'});
+      expect((await s2.agents.ask('w', 'write')).content, 'A scene from the record.');
+      expect(gate2.checks, 2);
+    });
+
+    test('a rewrite that comes out worse is not delivered: the best version '
+        'the check saw goes out', () async {
+      final llm = _Seq([
+        'Ran 6 km.',
+        'The record supports this sentence, so I kept it. Ran 6 km. Ran 99 km.',
+      ]);
+      final gate = _MarksByText({
+        'Ran 6 km.': 1,
+        'The record supports this sentence, so I kept it. Ran 6 km. Ran 99 km.': 3,
+      });
+      final s = await build(llm, gate, rounds: 1);
+      final r = await s.agents.ask('w', 'runs?');
+      expect(r.content, 'Ran 6 km.');
+      expect(gate.checks, 2);
+    });
+
+    test('with no rounds set nothing is rewritten', () async {
+      final llm = _Seq(['The price is 12M.']);
+      final gate = _MarkUntil('10M');
+      final s = await build(llm, gate, rounds: 0);
+      final r = await s.agents.ask('w', 'price?');
+      expect(r.content, 'The price is 12M.');
+      expect(gate.checks, 1);
+    });
+  });
+
+  group('routing: the constraints decide first (spec 30 §5.1)', () {
+    Future<KnowledgeSystem> build(_Llm llm) async {
+      final s = _system(llm);
+      await _agent(s, 'mgr', role: AgentRole.manager);
+      await _agent(s, 'fin');
+      await _agent(s, 'ops');
+      return s;
+    }
+
+    test('one candidate needs no model', () async {
+      final llm = _Llm('{"targetAgentId":"ops","confidence":0.9}');
+      final s = await build(llm);
+      final d = await s.agents.route('mgr', 'unpaid invoices?',
+          candidateAgentIds: ['fin']);
+      expect(d.targetAgentId, 'fin');
+      expect(d.decidedBy, 'engine');
+      expect(llm.prompt, isNull, reason: 'the model was not asked');
+    });
+
+    test('no candidate is answered without a model', () async {
+      final llm = _Llm('{"targetAgentId":"fin","confidence":0.9}');
+      final s = await build(llm);
+      final d = await s.agents.route('mgr', 'anything',
+          candidateAgentIds: ['mgr']);
+      expect(d.targetAgentId, isEmpty);
+      expect(d.decidedBy, 'engine');
+      expect(llm.prompt, isNull);
+    });
+
+    test('among several the model chooses; a pick outside the candidates '
+        'is refused by the engine', () async {
+      final llm = _Llm('{"targetAgentId":"fin","confidence":0.8}');
+      final s = await build(llm);
+      final d = await s.agents.route('mgr', 'unpaid invoices?',
+          candidateAgentIds: ['fin', 'ops']);
+      expect(d.targetAgentId, 'fin');
+      expect(d.decidedBy, 'model');
+      expect(llm.prompt, isNotNull);
+
+      final stray = _Llm('{"targetAgentId":"ceo","confidence":0.8,'
+          '"reason":"seems right"}');
+      final s2 = await build(stray);
+      final d2 = await s2.agents.route('mgr', 'unpaid invoices?',
+          candidateAgentIds: ['fin', 'ops']);
+      expect(d2.targetAgentId, isEmpty);
+      expect(d2.decidedBy, 'engine');
+      expect(d2.reason, contains('outside the candidates'));
+      expect(d2.reason, contains('seems right'));
+    });
+  });
+}
+
+/// A host's answer check that reports what it was told to.
+/// A model that answers each call with the next reply, and keeps what it
+/// was asked.
+class _Seq extends StubLlmPort {
+  _Seq(this.replies);
+  final List<String> replies;
+  final List<String> prompts = <String>[];
+  final List<LlmRequest> requests = <LlmRequest>[];
+  var _i = 0;
+
+  @override
+  Future<LlmResponse> complete(LlmRequest request) async {
+    requests.add(request);
+    prompts.add(request.prompt ?? request.messages?.last.content ?? '');
+    return LlmResponse(content: replies[_i++ % replies.length]);
+  }
+}
+
+/// Marks every answer until it contains [good].
+class _MarkUntil implements AgentResponseGatePort {
+  _MarkUntil(this.good, {this.fact = 'recorded', this.status = 'conflicting'});
+  final String good;
+  final String fact;
+  final String status;
+  var checks = 0;
+
+  @override
+  Future<AgentResponseCheck?> check({
+    required String agentId,
+    required String request,
+    required String response,
+    String? workspaceId,
+  }) async {
+    checks++;
+    final ok = response.contains(good);
+    return AgentResponseCheck(
+      text: response,
+      rewrite: ok
+          ? const <AgentRewriteRequest>[]
+          : [
+              AgentRewriteRequest(
+                statement: response,
+                status: status,
+                facts: [fact],
+              ),
+            ],
+      record: const <String, Object?>{'claims': 1},
+    );
+  }
+}
+
+/// Marks each answer with the number of contradicted sentences given for it.
+class _MarksByText implements AgentResponseGatePort {
+  _MarksByText(this.marks);
+  final Map<String, int> marks;
+  var checks = 0;
+
+  @override
+  Future<AgentResponseCheck?> check({
+    required String agentId,
+    required String request,
+    required String response,
+    String? workspaceId,
+  }) async {
+    checks++;
+    final n = marks[response] ?? 0;
+    return AgentResponseCheck(
+      text: response,
+      rewrite: [
+        for (var i = 0; i < n; i++)
+          AgentRewriteRequest(statement: 's$i', status: 'conflicting', facts: const ['f']),
+      ],
+      record: <String, Object?>{'claims': n},
+    );
+  }
+}
+
+class _Gate implements AgentResponseGatePort {
+  _Gate({
+    this.conflicting = 0,
+    this.supported = 0,
+    this.speculation = 1,
+    this.hedged = 0,
+    this.broken = false,
+  });
+  final int conflicting;
+  final int supported;
+  final int speculation;
+
+  /// How many of the speculation sentences are hedges (opinion, limit,
+  /// offer) rather than unsupported statements of fact.
+  final int hedged;
+  final bool broken;
+
+  @override
+  Future<AgentResponseCheck?> check({
+    required String agentId,
+    required String request,
+    required String response,
+    String? workspaceId,
+  }) async {
+    if (broken) throw StateError('no store');
+    return AgentResponseCheck(
+      text: response,
+      record: <String, Object?>{
+        'validationId': 'v1',
+        'result': conflicting > 0 ? 'failed' : 'passed',
+        'claims': conflicting + supported + speculation,
+        'byStatus': <String, Object?>{
+          if (conflicting > 0) 'conflicting': conflicting,
+          if (supported > 0) 'supported': supported,
+          if (speculation > 0) 'speculation': speculation,
+        },
+        'hedged': hedged,
+      },
+    );
+  }
 }

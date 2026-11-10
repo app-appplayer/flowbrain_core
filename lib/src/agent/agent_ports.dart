@@ -115,3 +115,81 @@ class AgentOutput {
 abstract class AgentOutputPort {
   Future<void> record(AgentOutput output);
 }
+
+/// What the host's check of an answer against the knowledge came to.
+/// One sentence of an answer the check marked, and what it should rest on.
+class AgentRewriteRequest {
+  const AgentRewriteRequest({
+    required this.statement,
+    required this.status,
+    this.reason,
+    this.facts = const <String>[],
+  });
+
+  /// The sentence as the answer had it.
+  final String statement;
+
+  /// `conflicting` or an unsupported state.
+  final String status;
+
+  /// Why it was marked, when the check says.
+  final String? reason;
+
+  /// The recorded statements it should rest on: the ones it contradicts, or
+  /// the nearest ones when nothing stands behind it.
+  final List<String> facts;
+}
+
+class AgentResponseCheck {
+  const AgentResponseCheck({
+    required this.text,
+    this.blocks = false,
+    this.reason,
+    this.record = const <String, Object?>{},
+    this.rewrite = const <AgentRewriteRequest>[],
+  });
+
+  /// The answer to deliver: the one given, or that one with a note after each
+  /// sentence the knowledge does not stand behind.
+  final String text;
+
+  /// The sentences the check marked, each with the facts it should rest on —
+  /// what a rewrite round gives the agent (platform spec 30 §5.1). Empty when
+  /// nothing is marked or the answer is not prose.
+  final List<AgentRewriteRequest> rewrite;
+
+  /// The answer must not be delivered.
+  final bool blocks;
+
+  /// Why, when it is blocked.
+  final String? reason;
+
+  /// What the record of the answer carries about the check (an id, the result,
+  /// the claims) — it rides on the output's `extra['validation']`.
+  final Map<String, Object?> record;
+}
+
+/// The check of an answer against what the knowledge holds, made before the
+/// answer is delivered (platform spec 12 §3: the answer is grounded). Null
+/// from [check] means the host has nothing to say and the answer goes as it
+/// is. A failure of the check never costs the agent its answer.
+abstract class AgentResponseGatePort {
+  Future<AgentResponseCheck?> check({
+    required String agentId,
+    required String request,
+    required String response,
+    String? workspaceId,
+  });
+}
+
+/// An answer the host's check refused to deliver.
+class AgentResponseBlockedException implements Exception {
+  const AgentResponseBlockedException({required this.agentId, this.reason});
+
+  final String agentId;
+  final String? reason;
+
+  @override
+  String toString() =>
+      'AgentResponseBlockedException($agentId${reason == null ? '' : ': $reason'})';
+}

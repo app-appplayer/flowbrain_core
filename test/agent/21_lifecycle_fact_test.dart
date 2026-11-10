@@ -14,7 +14,16 @@
 library;
 
 import 'package:flowbrain_core/flowbrain_core.dart';
+import 'package:flowbrain_core/src/agent/agent_lifecycle_entity.dart';
+import 'package:mcp_knowledge/mcp_knowledge.dart' show Entity, FactGraphRuntime;
 import 'package:test/test.dart';
+
+/// The entity store of a fact-graph release that exposes it (the runtime's
+/// own member wins where there is one).
+extension on FactGraphRuntime {
+  // ignore: unused_element
+  dynamic get entityStorage => (this as dynamic).entityStorage;
+}
 
 KnowledgeSystem _buildSystem({
   bool recordLifecycleAsFacts = true,
@@ -306,6 +315,111 @@ void main() {
       expect(types, contains(AgentLifecycleFactType.forkAssigned));
       expect(types, contains(AgentLifecycleFactType.agentInvoked));
       expect(types, contains(AgentLifecycleFactType.forkEvolved));
+    });
+
+    test('T-AGT-LF-012 — the entity a lifecycle fact refers to exists once',
+        () async {
+      final system = _buildSystem();
+      await system.agents.createAgent(
+        id: 'editor',
+        displayName: 'Editor',
+        model: ModelSpec.stub(),
+        workspaceId: 'w1',
+      );
+      await system.agents.ask('editor', 'hi');
+      await system.agents.ask('editor', 'again');
+      await system.agents.deleteAgent('editor');
+
+      final entity = await system.factGraph.entityStorage.getEntity('editor');
+      expect(entity, isNotNull);
+      expect(entity!.type, 'agent');
+      expect(entity.workspaceId, 'w1');
+      final facts = await system.facts.queryFacts(
+        const FactQuery(workspaceId: 'w1', entityId: 'editor'),
+      );
+      expect(
+        facts.map((f) => f.type),
+        contains(AgentLifecycleFactType.agentDeleted),
+      );
+    });
+
+    test('T-AGT-LF-013 — an entity that is already there is left as it is',
+        () async {
+      final system = _buildSystem();
+      final at = DateTime.utc(2026, 1, 1);
+      await system.factGraph.entityStorage.saveEntity(
+        Entity(
+          entityId: 'editor',
+          workspaceId: 'w1',
+          type: 'person',
+          canonicalName: 'The Editor',
+          createdAt: at,
+          updatedAt: at,
+        ),
+      );
+      await system.agents.createAgent(
+        id: 'editor',
+        displayName: 'Editor',
+        model: ModelSpec.stub(),
+        workspaceId: 'w1',
+      );
+      await system.agents.ask('editor', 'hi');
+
+      final entity = await system.factGraph.entityStorage.getEntity('editor');
+      expect(entity!.type, 'person');
+      expect(entity.canonicalName, 'The Editor');
+      expect(entity.updatedAt, at);
+    });
+
+    test('T-AGT-LF-014 — each agent gets its own entity, in its workspace',
+        () async {
+      final system = _buildSystem();
+      for (final (id, ws) in [('a1', 'w1'), ('a2', 'w2')]) {
+        await system.agents.createAgent(
+          id: id,
+          displayName: id,
+          model: ModelSpec.stub(),
+          workspaceId: ws,
+        );
+        await system.agents.ask(id, 'hi');
+      }
+      final a1 = await system.factGraph.entityStorage.getEntity('a1');
+      final a2 = await system.factGraph.entityStorage.getEntity('a2');
+      expect(a1!.workspaceId, 'w1');
+      expect(a2!.workspaceId, 'w2');
+      expect(a1.canonicalName, 'a1');
+      expect(a1.type, 'agent');
+    });
+
+    test('T-AGT-LF-015 — a fact that names no entity registers none',
+        () async {
+      final system = _buildSystem();
+      await ensureAgentEntity(
+        system,
+        FactRecord(
+          id: 'x/1',
+          workspaceId: 'w1',
+          type: 'note',
+          content: const {},
+          createdAt: DateTime.utc(2026, 1, 1),
+        ),
+      );
+      final found = await system.factGraph.entityStorage
+          .getEntity('x/1');
+      expect(found, isNull);
+    });
+
+    test('T-AGT-LF-016 — with lifecycle facts off no entity is registered',
+        () async {
+      final system = _buildSystem(recordLifecycleAsFacts: false);
+      await system.agents.createAgent(
+        id: 'editor',
+        displayName: 'Editor',
+        model: ModelSpec.stub(),
+        workspaceId: 'w1',
+      );
+      await system.agents.ask('editor', 'hi');
+      expect(await system.factGraph.entityStorage.getEntity('editor'), isNull);
     });
   });
 }

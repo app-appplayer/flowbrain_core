@@ -132,6 +132,7 @@ class InfraPorts {
     this.llmProviders,
     this.agentContext,
     this.agentOutputs,
+    this.agentResponseGate,
   }) : _ports = knowledgePorts ?? const kn.KnowledgePorts();
 
   /// In-memory smoke wiring — `kvStorage` + `event` are populated. Other
@@ -160,6 +161,10 @@ class InfraPorts {
   /// Where an agent's answers, reviews and routing decisions are put down as
   /// evidence (spec 30 §5.1). Null keeps agents as they were.
   final AgentOutputPort? agentOutputs;
+
+  /// The check of an answer against the host's knowledge, made before the
+  /// answer is delivered (spec 12 §3). Null keeps agents as they were.
+  final AgentResponseGatePort? agentResponseGate;
 
   /// Internal accessor used by the `KnowledgeSystem` wrapper to forward
   /// the underlying `KnowledgePorts` to the wrapped `mcp.KnowledgeSystem`.
@@ -199,6 +204,7 @@ class InfraPorts {
     EthosStorePort? ethosStore,
     AgentContextPort? agentContext,
     AgentOutputPort? agentOutputs,
+    AgentResponseGatePort? agentResponseGate,
   }) {
     final base = knowledgePorts ?? _ports;
     final updated = (llm != null ||
@@ -225,6 +231,7 @@ class InfraPorts {
       llmProviders: llmProviders ?? this.llmProviders,
       agentContext: agentContext ?? this.agentContext,
       agentOutputs: agentOutputs ?? this.agentOutputs,
+      agentResponseGate: agentResponseGate ?? this.agentResponseGate,
     );
   }
 }

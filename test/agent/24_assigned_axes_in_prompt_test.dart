@@ -242,14 +242,18 @@ void main() {
         workspaceId: 'w1',
         systemPrompt: 'You route.',
       );
-      await system.agents.createAgent(
-        id: 'w',
-        displayName: 'W',
-        role: AgentRole.worker,
-        model: const ModelSpec(provider: 'cap', model: 'x'),
-        workspaceId: 'w1',
-      );
-      await system.agents.route('mgr', 'do the thing', candidateAgentIds: ['w']);
+      // Two candidates: with one the engine routes without asking the model.
+      for (final id in ['w', 'w2']) {
+        await system.agents.createAgent(
+          id: id,
+          displayName: id.toUpperCase(),
+          role: AgentRole.worker,
+          model: const ModelSpec(provider: 'cap', model: 'x'),
+          workspaceId: 'w1',
+        );
+      }
+      await system.agents
+          .route('mgr', 'do the thing', candidateAgentIds: ['w', 'w2']);
       expect(cap.captured, 'You route.');
     });
 

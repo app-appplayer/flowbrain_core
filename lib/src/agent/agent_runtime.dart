@@ -30,6 +30,7 @@ import '../system/knowledge_system.dart' show KnowledgeSystem;
 import 'agent_config.dart';
 import 'agent_event.dart';
 import 'agent_exception.dart';
+import 'agent_lifecycle_entity.dart';
 import 'agent_lifecycle_fact.dart';
 import 'agent_models.dart';
 import 'agent_ports.dart';
@@ -54,6 +55,7 @@ class AgentRuntime {
     ReviewerEngine reviewerEngine = const ReviewerEngine(),
     AgentContextPort? contextPort,
     AgentOutputPort? outputPort,
+    AgentResponseGatePort? responseGate,
   })  : _registry = registry,
         _conversationStore = conversationStore,
         // ignore: unused_field
@@ -67,7 +69,8 @@ class AgentRuntime {
         _managerRouter = managerRouter,
         _reviewerEngine = reviewerEngine,
         _contextPort = contextPort,
-        _outputPort = outputPort;
+        _outputPort = outputPort,
+        _responseGate = responseGate;
 
   final AgentRegistry _registry;
   final ConversationStore _conversationStore;
@@ -81,6 +84,7 @@ class AgentRuntime {
   final ReviewerEngine _reviewerEngine;
   final AgentContextPort? _contextPort;
   final AgentOutputPort? _outputPort;
+  final AgentResponseGatePort? _responseGate;
 
   AgentRegistry get registry => _registry;
   ConversationStore get conversationStore => _conversationStore;
@@ -214,6 +218,110 @@ class AgentRuntime {
       }
     }
 
+    // The host's check of the answer against what the knowledge holds, before
+    // delivery (spec 12 §3). The answer may be annotated or refused; a check
+    // that cannot be made leaves the answer as it is.
+    Map<String, Object?>? checkRecord;
+    final gate = _responseGate;
+    if (success && gate != null && content.isNotEmpty) {
+      try {
+        var checked = await gate.check(
+          agentId: agentId,
+          request: message,
+          response: content,
+          workspaceId: agent.workspaceId,
+        );
+        // Rewrite rounds (spec 30 §5.1): the marked sentences go back to the
+        // agent with the facts they should rest on, and the new answer is
+        // checked again — the same engine check every round, so it settles.
+        // A slow device or a weak model buys accuracy with rounds and time.
+        final rounds = <Map<String, Object?>>[];
+        final budget = _config.answerRewriteBudget;
+        final started = DateTime.now();
+        List<AgentRewriteRequest> toRewrite(AgentResponseCheck? c) => [
+              for (final r in c?.rewrite ?? const <AgentRewriteRequest>[])
+                if (_config.answerRewriteStatuses.contains(r.status)) r,
+            ];
+        // How bad a version is by the engine's check: contradictions first,
+        // then every other marked sentence. The version delivered is the
+        // best the rounds reached, so a rewrite that came out worse (a reply
+        // that argues with the check instead of answering) is not the one
+        // that goes out.
+        (int, int) marksOf(AgentResponseCheck? c) => (
+              (c?.rewrite ?? const <AgentRewriteRequest>[])
+                  .where((r) => r.status == 'conflicting')
+                  .length,
+              (c?.rewrite ?? const <AgentRewriteRequest>[]).length,
+            );
+        bool better((int, int) a, (int, int) b) =>
+            a.$1 < b.$1 || (a.$1 == b.$1 && a.$2 <= b.$2);
+        var bestContent = content;
+        var bestCheck = checked;
+        while (checked != null &&
+            toRewrite(checked).isNotEmpty &&
+            rounds.length < _config.answerRewriteRounds &&
+            (budget == null || DateTime.now().difference(started) < budget)) {
+          final marked = toRewrite(checked);
+          final asked = marked.length;
+          // Answered afresh, not as a reply to its own answer: shown its
+          // earlier answer, a model writes about it ("corrections to my last
+          // report") instead of answering. The request goes again with what
+          // not to say and what the record says.
+          final rewritten = await llm.complete(LlmRequest(
+            systemPrompt: '$effectiveSystemPrompt\n\n${_rewritePrompt(marked)}',
+            messages: _buildMessages(history, message, context),
+            model: agent.model.model,
+            maxTokens: agent.model.maxTokens ?? _config.defaultModel?.maxTokens,
+            temperature:
+                agent.model.temperature ?? _config.defaultModel?.temperature,
+          ));
+          if (rewritten.content.trim().isEmpty) break;
+          content = rewritten.content;
+          checked = await gate.check(
+            agentId: agentId,
+            request: message,
+            response: content,
+            workspaceId: agent.workspaceId,
+          );
+          rounds.add(<String, Object?>{
+            'marked': asked,
+            'left': toRewrite(checked).length,
+          });
+          if (better(marksOf(checked), marksOf(bestCheck))) {
+            bestContent = content;
+            bestCheck = checked;
+          }
+        }
+        if (rounds.isNotEmpty) {
+          content = bestContent;
+          checked = bestCheck;
+        }
+        if (checked != null && rounds.isNotEmpty) {
+          checked = AgentResponseCheck(
+            text: checked.text,
+            blocks: checked.blocks,
+            reason: checked.reason,
+            rewrite: checked.rewrite,
+            record: <String, Object?>{...checked.record, 'rewrites': rounds},
+          );
+        }
+        if (checked != null) {
+          if (checked.blocks) {
+            success = false;
+            thrown = AgentResponseBlockedException(
+              agentId: agentId,
+              reason: checked.reason,
+            );
+          } else {
+            content = checked.text;
+          }
+          if (checked.record.isNotEmpty) checkRecord = checked.record;
+        }
+      } catch (_) {
+        // Fails open: a check that cannot be made never costs the answer.
+      }
+    }
+
     final timestamp = DateTime.now();
 
     if (success) {
@@ -252,6 +360,7 @@ class AgentRuntime {
           tokenUsage: tokenUsage,
           timestamp: timestamp,
         );
+        await ensureAgentEntity(ks, fact);
         await ks.facts.writeFacts([fact]);
       } catch (e) {
         _eventBus.emit(AgentLifecycleFactFailedEvent(
@@ -281,6 +390,7 @@ class AgentRuntime {
         factIds: readFactIds,
         extra: <String, Object?>{
           if (asOf != null) 'asOf': asOf.toUtc().toIso8601String(),
+          if (checkRecord != null) 'validation': checkRecord,
           ...?recordExtra,
         },
       ));
@@ -338,21 +448,51 @@ class AgentRuntime {
     final filtered =
         candidates.where((a) => a.id != managerId).toList(growable: false);
 
-    final prompt = _managerRouter.buildPrompt(
-      manager: manager,
-      request: request,
-      candidates: filtered,
-    );
-
-    final llm = _resolveLlmFor(manager.model);
+    // The constraints decide first (platform spec 30 §5.1): nobody to route
+    // to, or exactly one, needs no model; a pick outside the candidates is
+    // refused whatever the model said. The model chooses only among several.
     final routeFactIds = <String>[];
-    final response = await llm.complete(LlmRequest(
-      systemPrompt: await _systemPromptWithAxes(managerId, manager.systemPrompt,
-          factIds: routeFactIds),
-      prompt: prompt,
-      model: manager.model.model,
-    ));
-    final decision = _managerRouter.parseDecision(response.content);
+    RoutingDecision decision;
+    if (filtered.isEmpty) {
+      decision = const RoutingDecision(
+        targetAgentId: '',
+        confidence: 0.0,
+        reason: 'no candidate to route to',
+        decidedBy: 'engine',
+      );
+    } else if (filtered.length == 1) {
+      decision = RoutingDecision(
+        targetAgentId: filtered.single.id,
+        confidence: 1.0,
+        reason: 'the only candidate',
+        decidedBy: 'engine',
+      );
+    } else {
+      final prompt = _managerRouter.buildPrompt(
+        manager: manager,
+        request: request,
+        candidates: filtered,
+      );
+      final llm = _resolveLlmFor(manager.model);
+      final response = await llm.complete(LlmRequest(
+        systemPrompt: await _systemPromptWithAxes(
+            managerId, manager.systemPrompt,
+            factIds: routeFactIds),
+        prompt: prompt,
+        model: manager.model.model,
+      ));
+      decision = _managerRouter.parseDecision(response.content);
+      final picked = decision.targetAgentId;
+      if (picked.isNotEmpty && !filtered.any((a) => a.id == picked)) {
+        decision = RoutingDecision(
+          targetAgentId: '',
+          confidence: 0.0,
+          reason: 'the pick $picked is outside the candidates'
+              '${decision.reason == null ? '' : ' — model: ${decision.reason}'}',
+          decidedBy: 'engine',
+        );
+      }
+    }
     await _recordOutput(AgentOutput(
       workspaceId: manager.workspaceId,
       flow: FlowStepRef.current,
@@ -363,6 +503,7 @@ class AgentRuntime {
         'targetAgentId': decision.targetAgentId,
         'confidence': decision.confidence,
         if (decision.reason != null) 'reason': decision.reason,
+        'decidedBy': decision.decidedBy,
       }),
       model: manager.model.model,
       at: DateTime.now(),
@@ -383,6 +524,56 @@ class AgentRuntime {
 
   // ── review ─────────────────────────────────────────────────────────────
 
+  /// How many claims the check found contradicting a recorded fact — the
+  /// record's `byStatus.conflicting`, as the knowledge store's gate writes it.
+  static int _conflictsIn(Map<String, dynamic> record) {
+    final by = record['byStatus'];
+    if (by is Map) {
+      final c = by['conflicting'];
+      if (c is num) return c.toInt();
+    }
+    return 0;
+  }
+
+  /// What a rewrite round asks: the marked sentences, why, and the recorded
+  /// statements each should rest on (spec 30 §5.1).
+  static String _rewritePrompt(List<AgentRewriteRequest> marked) {
+    final b = StringBuffer()
+      ..writeln('## Before you answer')
+      ..writeln('An answer to this request said the sentences below, and the '
+          'record does not stand behind them. Answer the request: say what '
+          'these sentences were about only as the recorded statements given '
+          'for each say it, or leave it out if they do not. If a sentence is '
+          'right as it stands, you may say it.')
+      ..writeln('Reply with the answer only, as the person who asked will '
+          'read it. Do not mention an earlier answer, this note, or any '
+          'check.');
+    for (final m in marked) {
+      b
+        ..writeln()
+        ..writeln('- Sentence: ${m.statement}')
+        ..writeln('  Marked: ${m.status}${m.reason == null ? '' : ' — ${m.reason}'}');
+      if (m.facts.isEmpty) {
+        b.writeln('  Recorded: (nothing the record says about it)');
+      } else {
+        for (final f in m.facts) {
+          b.writeln('  Recorded: $f');
+        }
+      }
+    }
+    return b.toString().trimRight();
+  }
+
+  /// How many claims the check left in [status].
+  static int _statusCount(Map<String, dynamic> record, String status) {
+    final by = record['byStatus'];
+    if (by is Map) {
+      final n = by[status];
+      if (n is num) return n.toInt();
+    }
+    return 0;
+  }
+
   Future<ReviewResult> review(String reviewerId, AgentReply targetReply) async {
     if (!_config.enableReviewer) {
       throw StateError(
@@ -401,42 +592,119 @@ class AgentRuntime {
     // The values the work is judged against: the reviewer may name the one
     // at stake, so the feedback reaches that value (spec 30 §5.1).
     final values = await _valuesOf(targetReply.agentId);
-    final prompt = _reviewerEngine.buildPrompt(
-      reviewer: reviewer,
-      targetReply: targetReply,
-      values: values,
-    );
-    final llm = _resolveLlmFor(reviewer.model);
-    // The reviewer judges against what it was given — its facts, profile and
-    // philosophy — the same way an ask() composes them.
     final reviewFactIds = <String>[];
-    final response = await llm.complete(LlmRequest(
-      systemPrompt: await _systemPromptWithAxes(
-          reviewerId, reviewer.systemPrompt,
-          factIds: reviewFactIds),
-      prompt: prompt,
-      model: reviewer.model.model,
-    ));
-    var result = _reviewerEngine.parseResult(response.content);
-    // Only a value the philosophy has can carry the feedback.
-    final chosen = result.valuePriorityId;
-    if (chosen != null && !values.any((v) => v.id == chosen)) {
-      result = ReviewResult(
-        verdict: result.verdict,
-        severity: result.severity,
-        comments: result.comments,
-      );
+
+    // The deterministic check settles first (platform spec 30 §5.1): the
+    // reviewed content against what is recorded. A contradiction fails the
+    // work and every claim supported passes it — neither needs the model —
+    // so the judgement rests on the facts, not on the model, and the model's
+    // share of it can be read over time. The model is asked only about what
+    // the facts leave open, and is told what the engine settled. A check that
+    // cannot be made decides nothing.
+    Map<String, dynamic>? record;
+    final gate = _responseGate;
+    if (gate != null && targetReply.content.trim().isNotEmpty) {
+      try {
+        final checked = await gate.check(
+          agentId: targetReply.agentId,
+          request: 'review',
+          response: targetReply.content,
+          workspaceId: reviewer.workspaceId,
+        );
+        if (checked != null && checked.record.isNotEmpty) {
+          record = Map<String, dynamic>.from(checked.record);
+        }
+      } catch (_) {
+        record = null;
+      }
     }
-    // A value is named only with how it was touched; "fell short" is the
-    // reading when the reviewer named a value and nothing else.
-    if (result.valuePriorityId != null && result.valueEffect == null) {
+    final conflicts = record == null ? 0 : _conflictsIn(record);
+    final claims = record == null ? 0 : (record['claims'] as num?)?.toInt() ?? 0;
+    final supported = record == null ? 0 : _statusCount(record, 'supported');
+    // A hedged sentence — a stated limit, an offer, an opinion marked as one —
+    // asserts nothing about the world; the check counts it apart (`hedged`)
+    // and the reader sees it marked. It neither supports nor blocks a pass. A
+    // factual sentence with no support is not hedged, whatever its status.
+    final hedged = record == null ? 0 : (record['hedged'] as num?)?.toInt() ?? 0;
+    final unverified = claims - conflicts - supported - hedged;
+
+    ReviewResult result;
+    if (record != null &&
+        supported > 0 &&
+        conflicts == 0 &&
+        unverified == 0) {
       result = ReviewResult(
-        verdict: result.verdict,
-        severity: result.severity,
-        comments: result.comments,
-        valuePriorityId: result.valuePriorityId,
-        valueEffect: 'violated',
+        verdict: ReviewVerdict.pass,
+        comments: hedged == 0
+            ? '$claims claim(s) supported by recorded facts'
+            : '$supported claim(s) supported by recorded facts · '
+                '$hedged hedged sentence(s) assert nothing',
+        decidedBy: 'engine',
+        engineCheck: record,
       );
+    } else {
+      final prompt = _reviewerEngine.buildPrompt(
+        reviewer: reviewer,
+        targetReply: targetReply,
+        values: values,
+        engineSummary: record == null
+            ? null
+            : '$supported supported · $unverified unverified · '
+                '$hedged hedged · $conflicts contradicted (of $claims claims)',
+      );
+      final llm = _resolveLlmFor(reviewer.model);
+      // The reviewer judges against what it was given — its facts, profile
+      // and philosophy — the same way an ask() composes them.
+      final response = await llm.complete(LlmRequest(
+        systemPrompt: await _systemPromptWithAxes(
+            reviewerId, reviewer.systemPrompt,
+            factIds: reviewFactIds),
+        prompt: prompt,
+        model: reviewer.model.model,
+      ));
+      result = _reviewerEngine.parseResult(response.content);
+      // Only a value the philosophy has can carry the feedback.
+      final chosen = result.valuePriorityId;
+      if (chosen != null && !values.any((v) => v.id == chosen)) {
+        result = ReviewResult(
+          verdict: result.verdict,
+          severity: result.severity,
+          comments: result.comments,
+        );
+      }
+      // A value is named only with how it was touched; "fell short" is the
+      // reading when the reviewer named a value and nothing else.
+      if (result.valuePriorityId != null && result.valueEffect == null) {
+        result = ReviewResult(
+          verdict: result.verdict,
+          severity: result.severity,
+          comments: result.comments,
+          valuePriorityId: result.valuePriorityId,
+          valueEffect: 'violated',
+        );
+      }
+      if (record != null) {
+        result = conflicts > 0
+            ? ReviewResult(
+                verdict: ReviewVerdict.fail,
+                severity: ReviewSeverity.high,
+                comments: 'contradicts $conflicts recorded fact(s)'
+                    '${result.comments == null ? '' : ' — model: ${result.comments}'}',
+                valuePriorityId: result.valuePriorityId,
+                valueEffect: result.valueEffect,
+                decidedBy: 'engine',
+                engineCheck: record,
+              )
+            : ReviewResult(
+                verdict: result.verdict,
+                severity: result.severity,
+                comments: result.comments,
+                valuePriorityId: result.valuePriorityId,
+                valueEffect: result.valueEffect,
+                decidedBy: 'model',
+                engineCheck: record,
+              );
+      }
     }
     await _recordOutput(AgentOutput(
       workspaceId: reviewer.workspaceId,
@@ -448,6 +716,7 @@ class AgentRuntime {
         'verdict': result.verdict.name,
         if (result.severity != null) 'severity': result.severity!.name,
         if (result.comments != null) 'comments': result.comments,
+        'decidedBy': result.decidedBy,
         if (result.valuePriorityId != null) ...{
           'valuePriorityId': result.valuePriorityId,
           'valueEffect': result.valueEffect,

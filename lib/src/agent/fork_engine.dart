@@ -20,6 +20,7 @@ import 'package:mcp_knowledge/mcp_knowledge.dart' as mcp;
 import '../system/knowledge_system.dart' show KnowledgeSystem;
 import 'agent_config.dart';
 import 'agent_event.dart';
+import 'agent_lifecycle_entity.dart';
 import 'agent_lifecycle_fact.dart';
 import 'agent_models.dart';
 import 'agent_registry.dart';
@@ -292,6 +293,7 @@ class ForkEngine {
             lineage: lineage,
             timestamp: now,
           );
+          await ensureAgentEntity(_system(), fact);
           await _system().facts.writeFacts([fact]);
         } catch (e) {
           // Best-effort — surface the silent failure via the event bus
