@@ -1,3 +1,8 @@
+## 0.2.1 - 2026-12-02
+
+- `mcp_knowledge` `^0.3.1`, `mcp_bundle` `^0.4.16` (a whole number in an
+  expression stays a whole number).
+
 ## 0.2.0 - 2026-11-10 - Answers checked against the knowledge, engine-first routing and review
 
 ### Breaking (behaviour through the dependency)
